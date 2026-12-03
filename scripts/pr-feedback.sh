@@ -28,6 +28,8 @@ set -euo pipefail
 #   COPILOT_WAIT_TIMEOUT     seconds to wait for an in-progress review (default 300)
 #   COPILOT_STARTUP_TIMEOUT  seconds to wait for auto-review to start after a push (default 90)
 #   COPILOT_REQUEST_TIMEOUT  seconds to wait for a review to start after requesting one (default 120)
+#   COPILOT_REQUEST_MAX_AGE  seconds a review request seen only in the PR timeline still
+#                            counts as pending (default 1800)
 #   PR_REVIEW_MAX_CYCLES     review-fix cycle cap reported to the skill (default 3)
 
 PR_NUMBER=""
@@ -38,6 +40,7 @@ WAIT_FOR_COPILOT=1
 COPILOT_WAIT_TIMEOUT="${COPILOT_WAIT_TIMEOUT:-300}"
 COPILOT_STARTUP_TIMEOUT="${COPILOT_STARTUP_TIMEOUT:-90}"
 COPILOT_REQUEST_TIMEOUT="${COPILOT_REQUEST_TIMEOUT:-120}"
+COPILOT_REQUEST_MAX_AGE="${COPILOT_REQUEST_MAX_AGE:-1800}"
 PR_REVIEW_MAX_CYCLES="${PR_REVIEW_MAX_CYCLES:-3}"
 # Exact GraphQL login of GitHub's Copilot code reviewer. Used to label a
 # thread as Copilot's (resolution reasons apply only to those); a substring
@@ -156,19 +159,68 @@ if [[ -z "$PR_NUMBER" ]]; then
 fi
 
 # --- Copilot review state helpers -------------------------------------------
-# While Copilot is reviewing, it appears in the PR's reviewRequests and/or as a
-# check run on the head SHA; when done, it submits a review whose commit_id
-# records the head SHA it covered. Either signal alone can lag, so in-progress
-# detection consults both.
+# While Copilot is reviewing, it is a requested reviewer on the PR and usually
+# also runs a check run on the head SHA; when done, it submits a review whose
+# commit_id records the head SHA it covered. Any one signal can lag or be
+# missing, so in-progress detection consults all of them.
 
 fetch_head_sha() {
   gh pr view "$PR_NUMBER" --json headRefOid -q .headRefOid
 }
 
+# Prints "true" when a Copilot review has been requested and not yet delivered.
+#
+# Asks GraphQL directly. `gh pr view --json reviewRequests` and the REST
+# requested_reviewers endpoint both returned an empty list while the Copilot
+# bot was pending (gh 2.96.0), because the requested reviewer is a Bot, not a
+# User or Team. Two signals, one query:
+#   1. reviewRequests lists the Copilot bot.
+#   2. The latest Copilot entry in the timeline is a review request, with no
+#      later Copilot review and no later removal of the request. This one is
+#      only trusted for COPILOT_REQUEST_MAX_AGE seconds, so a request Copilot
+#      never answers cannot read as pending forever.
 copilot_pending() {
-  gh pr view "$PR_NUMBER" --json reviewRequests \
-    -q '[.reviewRequests[].login // empty] | map(ascii_downcase) | any(contains("copilot"))' \
-    2>/dev/null || echo "false"
+  local response pending
+  # Captured rather than piped: on a GraphQL error gh exits non-zero but still
+  # prints a body, and only a clean answer may be reported.
+  if response="$(gh api graphql \
+    -f owner="$OWNER" -f name="$REPO_NAME" -F number="$PR_NUMBER" \
+    -f query='
+      query($owner: String!, $name: String!, $number: Int!) {
+        repository(owner: $owner, name: $name) {
+          pullRequest(number: $number) {
+            reviewRequests(first: 100) {
+              nodes { requestedReviewer { __typename ... on Bot { login } } }
+            }
+            timelineItems(last: 50, itemTypes: [REVIEW_REQUESTED_EVENT, REVIEW_REQUEST_REMOVED_EVENT, PULL_REQUEST_REVIEW]) {
+              nodes {
+                __typename
+                ... on ReviewRequestedEvent { createdAt requestedReviewer { __typename ... on Bot { login } } }
+                ... on ReviewRequestRemovedEvent { requestedReviewer { __typename ... on Bot { login } } }
+                ... on PullRequestReview { author { __typename login } }
+              }
+            }
+          }
+        }
+      }' 2>/dev/null)" \
+    && pending="$(jq -r --argjson max_age "$COPILOT_REQUEST_MAX_AGE" '
+        def is_copilot:
+          (.__typename // "") == "Bot"
+          and ((.login // "") | ascii_downcase | contains("copilot"));
+        .data.repository.pullRequest as $pr
+        | ([$pr.reviewRequests.nodes[]? | .requestedReviewer // {} | select(is_copilot)] | length > 0) as $requested
+        | ([$pr.timelineItems.nodes[]?
+            | select((.requestedReviewer // .author // {}) | is_copilot)]
+           | last // {}) as $latest
+        | ($latest.__typename == "ReviewRequestedEvent"
+           and (now - ($latest.createdAt | fromdateiso8601)) < $max_age) as $awaited
+        | $requested or $awaited' <<< "$response" 2>/dev/null)" \
+    && [[ "$pending" == "true" || "$pending" == "false" ]]; then
+    echo "$pending"
+  else
+    echo "Warning: could not query Copilot review requests for PR #$PR_NUMBER; treating as not pending." >&2
+    echo "false"
+  fi
 }
 
 # Status of the latest Copilot check run on a SHA: "queued", "in_progress",
@@ -201,8 +253,8 @@ copilot_last_review_sha() {
         | sort_by(.submitted_at) | (last // {}) | .commit_id // ""'
 }
 
-# Polls until Copilot is neither a requested reviewer nor running a check run
-# on the given SHA. Sets COPILOT_WAITED and COPILOT_WAIT_RESULT (completed|timeout).
+# Polls until no Copilot review is requested or awaited and no Copilot check
+# run is active on the given SHA. Sets COPILOT_WAITED and COPILOT_WAIT_RESULT (completed|timeout).
 wait_for_copilot() {
   local sha="${1:-}"
   COPILOT_WAITED=0
@@ -278,7 +330,7 @@ if (( AFTER_PUSH == 1 )); then
         # below see nothing and report "completed" against the old head.
         wait_for_copilot_start "$EXPECTED_SHA" "$COPILOT_REQUEST_TIMEOUT" "requested review"
         if (( STARTED == 0 )); then
-          echo "Copilot review status: timeout (requested a review but none started within ${COPILOT_REQUEST_TIMEOUT}s)"
+          echo "Copilot review status: timeout (requested a review but none was detected starting within ${COPILOT_REQUEST_TIMEOUT}s)"
           exit 0
         fi
       else
@@ -415,7 +467,8 @@ elif [[ -n "$COPILOT_LAST_SHA" && "$COPILOT_LAST_SHA" == "$HEAD_SHA" ]]; then
 elif [[ -n "$COPILOT_LAST_SHA" ]]; then
   COPILOT_STATE="stale"
 else
-  COPILOT_STATE="none"
+  # Not "none": the signals found nothing, which is not proof nothing is coming.
+  COPILOT_STATE="not_detected"
 fi
 
 # Prepended to every jq program that emits participant- or CI-authored text.
@@ -461,10 +514,10 @@ JQ_UNTRUST='
       fi
       ;;
     stale)
-      echo "Copilot last reviewed commit $COPILOT_LAST_SHA but the head is now $HEAD_SHA, and no new review is pending. Copilot feedback below may be stale relative to recent pushes."
+      echo "Copilot last reviewed commit $COPILOT_LAST_SHA but the head is now $HEAD_SHA, and no new review was detected as pending. Copilot feedback below may be stale relative to recent pushes."
       ;;
-    none)
-      echo "No Copilot review found and none pending on this PR."
+    not_detected)
+      echo "No Copilot review was found on this PR and none was detected as pending. This is what was detected, not proof that none is coming: a review requested moments ago may not be visible yet. Do not tell the user the PR has no Copilot feedback; say none was detected."
       ;;
   esac
   if [[ "$COPILOT_WAIT_RESULT" == "completed" && "$COPILOT_WAITED" -gt 0 ]]; then
